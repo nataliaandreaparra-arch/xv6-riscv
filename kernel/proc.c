@@ -132,8 +132,17 @@ q_tail(struct proc *p)
 {
   p->qseq = __atomic_fetch_add(&seq_tail, 1, __ATOMIC_SEQ_CST);
 }
+static uint64 seq_head = (1ULL << 62) - 1;
+
+// Pone a p al frente de su cola. Llamar con p->lock tomado.
+static void
+q_front(struct proc *p)
+{
+  p->qseq = __atomic_fetch_sub(&seq_head, 1, __ATOMIC_SEQ_CST);
+}
 #else
-#define q_tail(p) ((void)0)
+#define q_tail(p) ((void)0) 
+#define q_front(p) ((void)0)
 #endif
 
 // Look in the process table for an UNUSED proc.
@@ -642,6 +651,56 @@ forkret(void)
   uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
   ((void (*)(uint64))trampoline_userret)(satp);
 }
+
+#if defined(SCHED_MLFQ)
+static const int mlfq_quantum[NQUEUE] = {MLFQ_Q0, MLFQ_Q1, MLFQ_Q2};
+
+// Cede la CPU conservando nivel y consumo (el llamador ya los ajusto).
+// front=1: queda al frente de su cola (desalojo); front=0: al final.
+static void
+mlfq_yield(int front)
+{
+  struct proc *p = myproc();
+
+  acquire(&p->lock);
+  if (front)
+    q_front(p);
+  else
+    q_tail(p);
+  p->state = RUNNABLE;
+  sched();
+  release(&p->lock);
+}
+
+// Se llama en cada interrupcion de reloj con un proceso en ejecucion
+// y sin ningun lock tomado.
+void
+mlfq_tick(void)
+{
+  struct proc *p = myproc();
+  int from, to, used;
+
+  acquire(&p->lock);
+  p->used++; // el tick se cuenta al proceso que esta en CPU
+  from = p->level;
+  used = p->used;
+  if (used >= mlfq_quantum[from]) {
+    to = (from < NQUEUE - 1) ? from + 1 : from; // en Q2 se queda en Q2
+    p->level = to;
+    p->used = 0;
+    release(&p->lock);
+#if TRACE
+    printk("tick=%d policy=MLFQ pid=%d event=%s from=Q%d to=Q%d used=%d "
+           "reason=QUANTUM\n",
+           (int)ticks_now(), p->pid, to != from ? "DEMOTE" : "ROTATE", from,
+           to, used);
+#endif
+    mlfq_yield(0); // al final de su cola (la nueva)
+    return;
+  }
+  release(&p->lock);
+}
+#endif
 
 // Register current process as waiting for wakeups on chan.
 void
