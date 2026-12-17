@@ -101,4 +101,7 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+// medicion de tiempo en el sistema (ticks del reloj)
+  uint t_creacion;             // tick en que quedo RUNNABLE tras kfork
+  uint t_terminacion;          // tick al entrar en kexit
 };

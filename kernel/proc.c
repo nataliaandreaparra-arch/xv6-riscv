@@ -102,6 +102,25 @@ allocpid()
   return pid;
 }
 
+#if defined(SCHED_MLFQ)
+#define POLICY_NAME "MLFQ"
+#else
+#define POLICY_NAME "RR"
+#endif
+
+// Lee el tick actual. No llamar con ningun p->lock tomado:
+// clockintr() usa el orden tickslock -> p->lock.
+static uint
+ticks_now(void)
+{
+  uint t;
+
+  acquire(&tickslock);
+  t = ticks;
+  release(&tickslock);
+  return t;
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -297,7 +316,9 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
+  uint t = ticks_now(); // antes de tomar np->lock (orden de locks)
   acquire(&np->lock);
+  np->t_creacion = t;
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -329,6 +350,13 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+p->t_terminacion = ticks_now();
+  if (strncmp(p->name, "mlfqtest", 16) == 0)
+    printk("MEDIDA politica=%s pid=%d t_creacion=%d t_terminacion=%d "
+           "tiempo_sistema=%d\n",
+           POLICY_NAME, p->pid, (int)p->t_creacion, (int)p->t_terminacion,
+           (int)(p->t_terminacion - p->t_creacion));
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
