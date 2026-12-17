@@ -79,6 +79,25 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
+# ---- Seleccion del planificador y trazas (se eligen al compilar) ----
+SCHEDULER ?= RR
+TRACE ?= 0
+
+ifeq ($(SCHEDULER),RR)
+CFLAGS += -DSCHED_RR
+else ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DSCHED_MLFQ
+else
+$(error SCHEDULER='$(SCHEDULER)' no es valido. Use SCHEDULER=RR o SCHEDULER=MLFQ)
+endif
+
+ifeq ($(TRACE),0)
+CFLAGS += -DTRACE=0
+else ifeq ($(TRACE),1)
+CFLAGS += -DTRACE=1
+else
+$(error TRACE='$(TRACE)' no es valido. Use TRACE=0 o TRACE=1)
+endif
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)

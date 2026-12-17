@@ -15,6 +15,12 @@ main()
     printkinit();
     printk("\n");
     printk("xv6 kernel is booting\n");
+#if defined(SCHED_MLFQ)
+    printk("scheduler=MLFQ colas=%d quantum=%d/%d/%d boost=%d trace=%d\n",
+           NQUEUE, MLFQ_Q0, MLFQ_Q1, MLFQ_Q2, MLFQ_BOOST, TRACE);
+#else
+    printk("scheduler=RR trace=%d\n", TRACE);
+#endif
     printk("\n");
     kinit();            // physical page allocator
     kvminit();          // create kernel page table

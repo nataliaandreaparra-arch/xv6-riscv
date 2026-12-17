@@ -12,3 +12,14 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+
+// ---- Planificador (ver Makefile: SCHEDULER, TRACE) ----
+#ifndef TRACE
+#define TRACE 0
+#endif
+
+#define NQUEUE      3     // numero de colas MLFQ
+#define MLFQ_Q0     5     // quantum de Q0 (ticks de CPU)
+#define MLFQ_Q1     10    // quantum de Q1
+#define MLFQ_Q2     15    // quantum de Q2
+#define MLFQ_BOOST  100   // periodo del priority boost (ticks)
