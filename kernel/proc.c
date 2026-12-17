@@ -121,6 +121,21 @@ ticks_now(void)
   return t;
 }
 
+#if defined(SCHED_MLFQ)
+// Orden dentro de las colas. Los contadores crecen hacia ambos lados desde
+// el centro, asi que "al final" y "al frente" nunca se cruzan.
+static uint64 seq_tail = 1ULL << 62;
+
+// Pone a p al final de su cola. Llamar con p->lock tomado.
+static void
+q_tail(struct proc *p)
+{
+  p->qseq = __atomic_fetch_add(&seq_tail, 1, __ATOMIC_SEQ_CST);
+}
+#else
+#define q_tail(p) ((void)0)
+#endif
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -143,6 +158,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->level = 0;
+  p->used = 0;
+  p->qseq = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -244,6 +262,8 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  q_tail(p);
+
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -319,6 +339,7 @@ kfork(void)
   uint t = ticks_now(); // antes de tomar np->lock (orden de locks)
   acquire(&np->lock);
   np->t_creacion = t;
+  q_tail(np);
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -446,6 +467,56 @@ kwait(uint64 addr)
   }
 }
 
+#if defined(SCHED_MLFQ)
+void
+scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    struct proc *best = 0;
+    int blevel = NQUEUE;
+    uint64 bseq = 0;
+
+    // Fase 1: buscar el candidato (un solo p->lock a la vez).
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE &&
+          (best == 0 || p->level < blevel ||
+           (p->level == blevel && p->qseq < bseq))) {
+        best = p;
+        blevel = p->level;
+        bseq = p->qseq;
+      }
+      release(&p->lock);
+    }
+
+    if (best == 0) {
+      asm volatile("wfi");
+      continue;
+    }
+
+    // Fase 2: confirmar el candidato y ejecutarlo.
+    acquire(&best->lock);
+    if (best->state == RUNNABLE && best->level == blevel &&
+        best->qseq == bseq) {
+      best->state = RUNNING;
+      c->proc = best;
+      swtch(&c->context, &best->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+    }
+    release(&best->lock);
+  }
+}
+#else
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -496,6 +567,7 @@ scheduler(void)
     }
   }
 }
+#endif
 
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
@@ -530,6 +602,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+  q_tail(p);
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -615,6 +688,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+        q_tail(p);
         p->state = RUNNABLE;
       }
     }
@@ -639,6 +713,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+        q_tail(p);
         p->state = RUNNABLE;
       }
       release(&p->lock);

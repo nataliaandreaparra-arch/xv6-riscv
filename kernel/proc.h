@@ -104,4 +104,9 @@ struct proc {
 // medicion de tiempo en el sistema (ticks del reloj)
   uint t_creacion;             // tick en que quedo RUNNABLE tras kfork
   uint t_terminacion;          // tick al entrar en kexit
+
+  // MLFQ (se leen y escriben con p->lock tomado)
+  int level;                   // cola actual: 0 (Q0) a 2 (Q2)
+  int used;                    // ticks de CPU consumidos en el nivel actual
+  uint64 qseq;                 // orden en la cola: menor = mas adelante
 };
