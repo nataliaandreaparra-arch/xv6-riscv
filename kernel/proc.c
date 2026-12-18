@@ -655,6 +655,20 @@ forkret(void)
 #if defined(SCHED_MLFQ)
 static const int mlfq_quantum[NQUEUE] = {MLFQ_Q0, MLFQ_Q1, MLFQ_Q2};
 
+// Registra un evento de planificacion (solo imprime con TRACE=1).
+// No llamar con ningun p->lock tomado.
+static void
+trace_ev(int pid, const char *ev, int from, int to, int used, const char *why)
+{
+#if TRACE
+  printk("tick=%d policy=MLFQ pid=%d event=%s from=Q%d to=Q%d used=%d "
+         "reason=%s\n",
+         (int)ticks_now(), pid, ev, from, to, used, why);
+#else
+  (void)pid; (void)ev; (void)from; (void)to; (void)used; (void)why;
+#endif
+}
+
 // Cede la CPU conservando nivel y consumo (el llamador ya los ajusto).
 // front=1: queda al frente de su cola (desalojo); front=0: al final.
 static void
@@ -672,6 +686,86 @@ mlfq_yield(int front)
   release(&p->lock);
 }
 
+// 1 si hay algun proceso RUNNABLE en una cola de mayor prioridad que lvl.
+// Un solo p->lock a la vez.
+static int
+higher_ready(int lvl)
+{
+  struct proc *p;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->level < lvl)
+      found = 1;
+    release(&p->lock);
+    if (found)
+      break;
+  }
+  return found;
+}
+
+// Recuperacion global de prioridad. self es el proceso en ejecucion.
+// Sin ningun p->lock tomado al entrar. Un solo p->lock a la vez.
+static void
+mlfq_boost(struct proc *self)
+{
+  struct proc *p, *best;
+  int blevel, from, used, pid;
+  uint64 bseq;
+  // frontera: todo lo encolado antes de este instante tiene qseq < start
+  uint64 start = __atomic_load_n(&seq_tail, __ATOMIC_SEQ_CST);
+
+  for (;;) {
+    // 1) el listo "mas adelantado" que aun no se ha movido (orden Q0,Q1,Q2)
+    best = 0;
+    blevel = NQUEUE;
+    bseq = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->qseq < start &&
+          (best == 0 || p->level < blevel ||
+           (p->level == blevel && p->qseq < bseq))) {
+        best = p;
+        blevel = p->level;
+        bseq = p->qseq;
+      }
+      release(&p->lock);
+    }
+    if (best == 0)
+      break;
+
+    // 2) confirmarlo y pasarlo al final de Q0 con consumo 0
+    acquire(&best->lock);
+    if (best->state == RUNNABLE && best->level == blevel &&
+        best->qseq == bseq) {
+      pid = best->pid;
+      from = best->level;
+      used = best->used;
+      best->level = 0;
+      best->used = 0;
+      q_tail(best); // qseq >= start: ya no vuelve a ser candidato
+      release(&best->lock);
+      trace_ev(pid, "BOOST", from, 0, used, "PERIODIC");
+    } else {
+      release(&best->lock);
+    }
+  }
+
+  // 3) el proceso en ejecucion (si hay) va al final de Q0 (lo encola
+  //    mlfq_yield)
+  if (self != 0) {
+    acquire(&self->lock);
+    pid = self->pid;
+    from = self->level;
+    used = self->used;
+    self->level = 0;
+    self->used = 0;
+    release(&self->lock);
+    trace_ev(pid, "BOOST", from, 0, used, "PERIODIC");
+  }
+}
+
 // Se llama en cada interrupcion de reloj con un proceso en ejecucion
 // y sin ningun lock tomado.
 void
@@ -679,26 +773,48 @@ mlfq_tick(void)
 {
   struct proc *p = myproc();
   int from, to, used;
+  // cada interrupcion de reloj hace ticks++ una sola vez: este tick es
+  // multiplo de MLFQ_BOOST en exactamente una interrupcion
+  int do_boost = (ticks_now() % MLFQ_BOOST == 0);
 
+  if (p == 0) { // la CPU esta en el planificador: nadie en ejecucion
+    if (do_boost)
+      mlfq_boost(0);
+    return;
+  }
+
+  // 1) contabilizar el tick al proceso que esta en CPU
   acquire(&p->lock);
-  p->used++; // el tick se cuenta al proceso que esta en CPU
+  p->used++;
   from = p->level;
   used = p->used;
+  release(&p->lock);
+
+  // 2) recuperacion global: gana sobre el descenso del mismo tick
+  if (do_boost) {
+    mlfq_boost(p);
+    mlfq_yield(0);
+    return;
+  }
+
+  // 3) quantum agotado: descenso (o rotacion en Q2)
   if (used >= mlfq_quantum[from]) {
-    to = (from < NQUEUE - 1) ? from + 1 : from; // en Q2 se queda en Q2
+    to = (from < NQUEUE - 1) ? from + 1 : from;
+    acquire(&p->lock);
     p->level = to;
     p->used = 0;
     release(&p->lock);
-#if TRACE
-    printk("tick=%d policy=MLFQ pid=%d event=%s from=Q%d to=Q%d used=%d "
-           "reason=QUANTUM\n",
-           (int)ticks_now(), p->pid, to != from ? "DEMOTE" : "ROTATE", from,
-           to, used);
-#endif
+    trace_ev(p->pid, to != from ? "DEMOTE" : "ROTATE", from, to, used,
+             "QUANTUM");
     mlfq_yield(0); // al final de su cola (la nueva)
     return;
   }
-  release(&p->lock);
+
+  // 4) desalojo: hay un listo de mayor prioridad
+  if (higher_ready(from)) {
+    trace_ev(p->pid, "PREEMPT", from, from, used, "PRIORITY");
+    mlfq_yield(1); // al frente de su misma cola
+  }
 }
 #endif
 
